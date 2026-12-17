@@ -1,0 +1,12 @@
+{
+  "labels": {
+    "personal-business": "Example Business",
+    "personal-plus": "Example Plus",
+    "cold-spare": "Example spare"
+  },
+  "fingerprints": {
+    "00000000000000000000": "personal-business",
+    "11111111111111111111": "personal-plus",
+    "22222222222222222222": "cold-spare"
+  }
+}

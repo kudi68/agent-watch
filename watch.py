@@ -21,6 +21,7 @@ import unicodedata
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from datetime import datetime
+import hashlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
@@ -363,11 +364,47 @@ QUOTA_PROVIDER_NAMES = {
     "claude": "Claude",
     "opencode-go": "OpenCode Go",
     "openrouter": "OpenRouter",
-    "x-super": "X Super（Grok Bot＋Cursor）",
+    "cursor": "Cursor",
 }
 X_SUPER_PROVIDER = "x-super"
 X_SUPER_NAME = "X Super（Grok Bot＋Cursor）"
-X_SUPER_SOURCE_PROVIDERS = ("grok-bot", "cursor")
+CODEX_QUOTA_ROLES = {
+    "personal-business": "本人 Business",
+    "personal-plus": "本人 Plus（至 12/25）",
+    "cold-spare": "冷備",
+}
+
+
+def load_codex_accounts(path: Path) -> tuple:
+    """Read private account labels and fingerprints; never log their contents."""
+    labels = dict(CODEX_QUOTA_ROLES)
+    fingerprints: Dict[str, str] = {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return labels, fingerprints
+    if not isinstance(data, dict):
+        return labels, fingerprints
+    raw_labels = data.get("labels")
+    if isinstance(raw_labels, dict):
+        for role, label in raw_labels.items():
+            if role in labels and isinstance(label, str) and label.strip():
+                labels[role] = label.strip()
+    raw_fingerprints = data.get("fingerprints")
+    if isinstance(raw_fingerprints, dict):
+        for value, role in raw_fingerprints.items():
+            if (isinstance(role, str) and role in labels
+                    and re.fullmatch(r"[0-9a-f]{20}", value)):
+                fingerprints[value] = role
+    return labels, fingerprints
+
+
+CODEX_QUOTA_ROLES, CODEX_ACCOUNT_FINGERPRINTS = load_codex_accounts(
+    _env_path("AGENT_WATCH_ACCOUNTS", Path(__file__).resolve().parent / "accounts.local.json")
+)
+CODEX_QUOTA_PLANS = (
+    "free", "go", "plus", "pro", "team", "business", "enterprise", "edu",
+)
 
 
 def keyword_matches(keyword: str, text: str) -> bool:
@@ -2925,6 +2962,49 @@ def ordered_quota_items(data: list) -> list:
     return ordered
 
 
+def annotate_duplicate_quota_accounts(items: list) -> list:
+    counts: Dict[str, int] = {}
+    ordinals: Dict[str, int] = {}
+    for item in items:
+        provider = item["provider"]
+        counts[provider] = counts.get(provider, 0) + 1
+    for item in items:
+        provider = item["provider"]
+        if counts[provider] < 2:
+            item.pop("accountLabel", None)
+            continue
+        ordinals[provider] = ordinals.get(provider, 0) + 1
+        item["accountLabel"] = f"帳戶 {ordinals[provider]}"
+    return items
+
+
+def separate_codex_quota_roles(items: list, now=None) -> list:
+    """Only a unique, explicitly attributed reading can fill a role."""
+    claims: Dict[str, list] = {role: [] for role in CODEX_QUOTA_ROLES}
+    for item in items:
+        role = item.pop("accountRole", None)
+        if item["provider"] == "codex" and role in claims:
+            claims[role].append(item)
+
+    assigned = set()
+    role_rows = []
+    for role, candidates in claims.items():
+        if role == "personal-plus" and (time.time() if now is None else now) >= 1798214400:
+            assigned.update(map(id, candidates))
+            continue
+        if (len(candidates) == 1 and quota_epoch(candidates[0].get("asOf")) is not None
+                and valid_quota_windows(candidates[0])):
+            item = candidates[0]
+            assigned.add(id(item))
+            role_rows.append({**item, "accountRole": role})
+        else:
+            role_rows.append({
+                "provider": "codex", "accountRole": role, "windows": [], "reason": "未知",
+            })
+    anonymous = [item for item in items if id(item) not in assigned]
+    return role_rows + annotate_duplicate_quota_accounts(anonymous)
+
+
 def quota_epoch(value: Any) -> Optional[float]:
     """Parse a quota timestamp without guessing when the value is unusable."""
     if isinstance(value, bool) or value is None:
@@ -2940,6 +3020,23 @@ def quota_epoch(value: Any) -> Optional[float]:
     if re.fullmatch(r"\d+(?:\.\d+)?", text):
         return quota_epoch(float(text))
     return parse_timestamp(text)
+
+
+def clean_quota_timestamp(value: Any) -> Any:
+    """Keep a complete timestamp, never surrounding source text."""
+    if isinstance(value, str):
+        value = value.strip()
+        if not (TIMESTAMP_RE.fullmatch(value) or re.fullmatch(r"\d{1,13}(?:\.\d+)?", value)):
+            return None
+    if not isinstance(value, (str, float, int)):
+        return None
+    try:
+        timestamp = quota_epoch(value)
+        if timestamp is not None and 0 < timestamp < 253402214400:
+            return value
+    except (OverflowError, ValueError):
+        pass
+    return None
 
 
 def format_quota_source_time(value: Any) -> str:
@@ -2998,8 +3095,8 @@ def rate_limit_window(name: str, value: Any) -> Optional[Dict[str, Any]]:
     return {
         "name": window_name,
         "used": used,
-        "window_minutes": minutes,
-        "resetsAt": value.get("resets_at"),
+        "window_minutes": minutes if type(minutes) is int else None,
+        "resetsAt": clean_quota_timestamp(value.get("resets_at")),
     }
 
 
@@ -3056,8 +3153,8 @@ def read_codex_quota_item(sessions_path: Path) -> Tuple[Dict[str, Any], str]:
     }
     try:
         session_file = latest_session_file(sessions_path)
-    except OSError as error:
-        return item, f"Codex sessions 讀取失敗：{error}"
+    except OSError:
+        return item, "Codex sessions 讀取失敗"
     if session_file is None:
         item["reason"] = "找不到 Codex session"
         return item, ""
@@ -3065,10 +3162,10 @@ def read_codex_quota_item(sessions_path: Path) -> Tuple[Dict[str, Any], str]:
     try:
         found, event_time, limits = latest_rate_limits(session_file)
         file_time = session_file.stat().st_mtime
-    except OSError as error:
-        return item, f"Codex session 讀取失敗：{error}"
+    except OSError:
+        return item, "Codex session 讀取失敗"
 
-    item["asOf"] = event_time if quota_epoch(event_time) is not None else file_time
+    item["asOf"] = clean_quota_timestamp(event_time) or file_time
     if not found:
         item["reason"] = "最新 session 尚無 rate_limits"
         return item, ""
@@ -3077,8 +3174,8 @@ def read_codex_quota_item(sessions_path: Path) -> Tuple[Dict[str, Any], str]:
         return item, ""
 
     plan = limits.get("plan_type")
-    if isinstance(plan, str) and plan.strip():
-        item["plan"] = plan.strip()
+    if plan in CODEX_QUOTA_PLANS:
+        item["plan"] = plan
     windows = []
     for name, key in (("5 hours", "primary"), ("7 days", "secondary")):
         window = rate_limit_window(name, limits.get(key))
@@ -3094,8 +3191,8 @@ def normalize_magpie_item(value: Any) -> Optional[Dict[str, Any]]:
     """Normalize one magpie quota row; unusable rows are dropped, not guessed."""
     if not isinstance(value, dict):
         return None
-    provider = str(value.get("provider") or "").strip()
-    if not provider:
+    provider = str(value.get("provider") or "").strip().casefold()
+    if provider not in QUOTA_PROVIDER_NAMES:
         return None
     windows = []
     raw_windows = value.get("windows")
@@ -3106,23 +3203,44 @@ def normalize_magpie_item(value: Any) -> Optional[Dict[str, Any]]:
             used = valid_quota_percent(window.get("used"))
             if used is None:
                 continue
+            name = str(window.get("name") or "額度窗口")
+            resets = window.get("resetsAt") or window.get("resets_at")
+            minutes = window.get("window_minutes")
+            if provider == "codex":
+                name = {
+                    "5 小時": "5 hours", "7 天": "7 days", "月": "Month",
+                }.get(quota_window_label(window), "額度窗口")
+                resets = clean_quota_timestamp(resets)
+                minutes = minutes if type(minutes) is int else None
             windows.append(
                 {
-                    "name": str(window.get("name") or "額度窗口"),
+                    "name": name,
                     "used": used,
-                    "resetsAt": window.get("resetsAt") or window.get("resets_at"),
-                    "window_minutes": window.get("window_minutes"),
+                    "resetsAt": resets,
+                    "window_minutes": minutes,
                 }
             )
-    return {
+    plan = value.get("plan")
+    if provider == "cursor" and (value.get("error") or not windows):
+        return None
+    role = value.get("accountRole")
+    if provider == "codex" and role is None and isinstance(value.get("user"), str):
+        fingerprint = hashlib.sha256(value["user"].strip().lower().encode()).hexdigest()[:20]
+        role = CODEX_ACCOUNT_FINGERPRINTS.get(fingerprint)
+        if plan not in (("plus",) if role == "personal-plus" else ("team", "business")):
+            role = None
+    item = {
         "provider": provider,
-        "name": value.get("name") or provider,
-        "kind": value.get("kind"),
-        "balance": value.get("balance"),
-        "plan": value.get("plan"),
-        "asOf": value.get("readAt"),
+        "name": QUOTA_PROVIDER_NAMES[provider],
+        "kind": value.get("kind") if provider != "codex" else None,
+        "balance": value.get("balance") if provider not in ("codex", "cursor") else None,
+        "plan": plan if provider != "codex" or plan in CODEX_QUOTA_PLANS else None,
+        "asOf": clean_quota_timestamp(value.get("readAt")),
         "windows": windows,
     }
+    if provider == "codex" and isinstance(role, str) and role in CODEX_QUOTA_ROLES:
+        item["accountRole"] = role
+    return item
 
 
 def grok_quota_path() -> Path:
@@ -3388,9 +3506,18 @@ class QuotaService:
         self.last_error = error
 
     def _read_magpie_quota(self) -> Tuple[list, str]:
+        items, errors = [], []
+        for provider in QUOTA_PROVIDER_NAMES:
+            rows, error = self._read_provider(provider)
+            items.extend(row for row in rows if row["provider"] == provider)
+            if error and provider != "cursor":
+                errors.append(error)
+        return items, "；".join(dict.fromkeys(errors))
+
+    def _read_provider(self, provider) -> Tuple[list, str]:
         try:
             res = subprocess.run(
-                [MAGPIE_COMMAND, "quota", "--json"],
+                [MAGPIE_COMMAND, "quota", "refresh", provider, "--json"],
                 capture_output=True,
                 text=True,
                 timeout=MAGPIE_TIMEOUT_SECONDS,
@@ -3402,6 +3529,8 @@ class QuotaService:
                 return [], "magpie quota 沒有輸出資料"
             try:
                 data = json.loads(res.stdout)
+                if isinstance(data, dict):
+                    data = data.get("providers", [data])
             except json.JSONDecodeError as error:
                 return [], f"magpie quota JSON 格式錯誤：{error}"
             if not isinstance(data, list):
@@ -3418,7 +3547,7 @@ class QuotaService:
             return [], f"magpie quota 讀取失敗：{e}"
 
     def _read_quota(self) -> Tuple[str, list, str]:
-        """Use magpie values or this read's local Codex session fallback."""
+        """Prefer Magpie and use local quota sources when needed."""
         magpie_items, magpie_error = self._read_magpie_quota()
         items = list(magpie_items)
         errors: List[str] = [magpie_error] if magpie_error else []
@@ -3435,19 +3564,16 @@ class QuotaService:
             if codex_error:
                 errors.append(codex_error)
             if quota_item_has_data(codex_item):
-                items = [item for item in items if str(item.get("provider", "")).lower() != "codex"]
+                # Preserve explicit role claims even when the source has no numbers.
+                items = [
+                    item for item in items
+                    if item["provider"] != "codex" or "accountRole" in item
+                ]
                 items.insert(0, codex_item)
                 providers.add("codex")
-        for provider in X_SUPER_SOURCE_PROVIDERS:
-            items = [
-                item for item in items
-                if str(item.get("provider", "")).casefold() != provider
-            ]
-            providers.discard(provider)
-        items.append(merge_x_super_quota_items(
-            read_grok_quota_item(), read_cursor_quota_item(),
-        ))
-        providers.add(X_SUPER_PROVIDER)
+        if "cursor" not in providers:
+            items.append(read_cursor_quota_item())
+            providers.add("cursor")
         for provider in QUOTA_PROVIDER_NAMES:
             if provider not in providers:
                 items.append({
@@ -3455,6 +3581,7 @@ class QuotaService:
                     "reason": "magpie 讀取失敗" if magpie_error else "無資料",
                     "fetchedAt": fetched_at,
                 })
+        items = separate_codex_quota_roles(items)
         return parse_quota_json(items), items, "；".join(errors)
 
     def fetch(self, force: bool = False) -> Tuple[str, list]:
@@ -3507,20 +3634,30 @@ def quota_data_time(item: Dict[str, Any]) -> str:
     return "時間未確認"
 
 
+def quota_item_display_name(item: Dict[str, Any]) -> str:
+    provider = str(item.get("provider") or "").casefold()
+    name = QUOTA_PROVIDER_NAMES.get(provider, str(item.get("name") or provider))
+    role = item.get("accountRole")
+    if provider == "codex" and isinstance(role, str) and role in CODEX_QUOTA_ROLES:
+        return CODEX_QUOTA_ROLES[role]
+    account_label = item.get("accountLabel")
+    if isinstance(account_label, str) and account_label.strip():
+        return f"{name}（{account_label}）"
+    return name
+
+
 def parse_quota_json(data: list) -> str:
     """Keep the home summary short; source and reset times live in details."""
     if not isinstance(data, list):
         return "額度：無資料"
     parts = []
-    seen = set()
     for item in ordered_quota_items(data):
         if not isinstance(item, dict):
             continue
         provider = str(item.get("provider") or "").strip()
-        if not provider or provider.lower() in seen:
+        if not provider:
             continue
-        seen.add(provider.lower())
-        name = QUOTA_PROVIDER_NAMES.get(provider.lower(), provider)
+        name = quota_item_display_name(item)
         windows = valid_quota_windows(item)
         if not quota_item_has_data(item):
             parts.append(f"{name}：{item.get('reason') or '無資料'}")
@@ -3578,7 +3715,7 @@ def render_full_quota_view(
     rendered = False
     for item in ordered_quota_items(quota_data):
         provider = str(item.get("provider", "")).casefold()
-        name = QUOTA_PROVIDER_NAMES.get(provider, str(item.get("name") or provider))
+        name = quota_item_display_name(item)
         plan = item.get("plan")
         title = name if not plan else f"{name} ({plan})"
         lines.append(f"[bold #c0caf5]{escape(title)}[/bold #c0caf5]")
@@ -3626,7 +3763,7 @@ def render_plain_quota_details(quota_data: list) -> List[str]:
     for item in ordered_quota_items(quota_data):
         if not isinstance(item, dict):
             continue
-        name = str(item.get("name") or item.get("provider") or "未知服務")
+        name = quota_item_display_name(item)
         source_time = quota_data_time(item)
         windows = valid_quota_windows(item)
         if not quota_item_has_data(item):
@@ -5433,54 +5570,36 @@ def render_task_row(agent: AgentInfo, width: int, now: float, selected: bool = F
 def render_home_quota(
     raw: list, width: int, stale: bool = False, now: Optional[float] = None,
 ) -> str:
-    """Show the most urgent window per provider, using the full chart's algorithm."""
+    """Show the most urgent window per account, keeping unfilled roles visible."""
     parts = []
     items = ordered_quota_items(raw)
-    providers: List[str] = []
+    with_values = any(quota_item_has_data(item) for item in items)
     for item in items:
-        provider = str(item.get("provider") or "").casefold()
-        if provider and provider not in providers:
-            providers.append(provider)
-    # Keep the one-line summary short: a source with no window and no balance
-    # only stays when nothing else has data, so the line still reads "無資料".
-    def _has_value(item: Dict[str, Any]) -> bool:
-        return bool(valid_quota_windows(item)) or (
-            isinstance(item.get("balance"), str) and bool(item["balance"].strip())
-        )
-
-    with_values = [
-        provider for provider in providers
-        if any(str(item.get("provider") or "").casefold() == provider and _has_value(item)
-               for item in items)
-    ]
-    if with_values:
-        providers = with_values
-    for provider in providers:
-        name = QUOTA_PROVIDER_NAMES.get(provider, provider)
+        has_data = quota_item_has_data(item)
+        if with_values and not has_data and "accountRole" not in item:
+            continue
+        name = escape(quota_item_display_name(item))
         candidates = []
-        balances = []
-        for item in items:
-            if str(item.get("provider", "")).casefold() != provider:
-                continue
-            if isinstance(item.get("balance"), str) and item["balance"].strip():
-                balances.append(item["balance"])
-            if quota_item_has_data(item):
-                for label, used, window in valid_quota_windows(item):
-                    progress = quota_time_progress(window, now)
-                    color, tag = quota_window_status(used, progress)
-                    severity = 2 if tag == "告急" else 1 if tag else 0
-                    candidates.append((severity, label, used, progress, color, tag))
+        balance = item.get("balance")
+        if has_data:
+            for label, used, window in valid_quota_windows(item):
+                progress = quota_time_progress(window, now)
+                color, tag = quota_window_status(used, progress)
+                severity = 2 if tag == "告急" else 1 if tag else 0
+                candidates.append((severity, label, used, progress, color, tag))
         if candidates:
             _, label, used, progress, color, tag = max(candidates, key=lambda entry: entry[0])
             label = {"5 小時": "5h", "7 天": "7d"}.get(label, label)
             bar = render_quota_chart(used, progress, 6)
             value = f"{escape(label)} {bar} [{color}]{used:g}%{' ' + tag if tag else ''}[/]"
-        elif balances:
-            value = escape(balances[0])
+        elif isinstance(balance, str) and balance.strip():
+            value = escape(balance)
+        elif "accountRole" in item:
+            value = "[#737b91]未知[/]"
         else:
             value = "[#737b91]無資料[/]"
         parts.append(f"{name} {value}")
-    if stale:
+    if stale and parts:
         parts[0] = "[#f7768e]過期 [/]" + parts[0]
     separator = "   "
     lines = []
@@ -5829,7 +5948,6 @@ TabPane {
 }
 #compact-quota-line {
     height: auto;
-    max-height: 2;
     padding: 0 1;
     background: #181b20;
 }
