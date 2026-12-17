@@ -442,12 +442,11 @@ class DailyStatsTests(unittest.TestCase):
             self.assertEqual((values.get("writer_a"), values.get("writer_b")), ("a1", "b1"))
 
     def test_second_writer_reads_only_after_the_first_writer_unlocks(self):
-        now = self.day_start() + 8 * 3600
+        # Capture today once for both IPC writers and the seed, even across midnight.
+        now = time.time()
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "daily.tsv"
             watch.write_daily_stats(
-                # 346: pin the row to `now`; without day_start the merge compares it
-                # against the real today and silently skips the base row after 10/28.
                 target, [], day_start=now, owned_columns=("base",),
                 row={"date": time.strftime("%Y-%m-%d", time.localtime(now)), "base": "b0"},
             )

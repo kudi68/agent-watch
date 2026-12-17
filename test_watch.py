@@ -971,7 +971,8 @@ class TestAgentWatch(IsolatedState, unittest.TestCase):
                 summary, raw, stale, error = service.snapshot()
                 self.assertFalse(service.refresh_in_background())
 
-        self.assertEqual(run.call_count, 1)
+        self.assertEqual([c.args[0][3] for c in run.call_args_list],
+                         ["codex", "claude", "opencode-go", "openrouter", "cursor"])
         self.assertIn("magpie 讀取失敗", summary)
         self.assertNotIn("88%", summary)
         self.assertNotIn("88%", render_full_quota_view(raw))
@@ -1668,9 +1669,9 @@ class V10MainPageTests(IsolatedState, unittest.IsolatedAsyncioTestCase):
         app.data_svc.refresh_in_background = lambda: False
         app.quota_svc.refresh_in_background = lambda force=False: False
         app.quota_svc.cached_raw = [
-            {"provider": "codex", "windows": [{"name": "5 hours", "used": 23}]},
-            {"provider": "claude", "windows": [{"name": "5 hours", "used": 45}]},
-            {"provider": "opencode-go", "windows": [{"name": "5 hours", "used": 10}]},
+            {"provider": "codex", "asOf": self.now, "windows": [{"name": "5 hours", "used": 23}]},
+            {"provider": "claude", "asOf": self.now, "windows": [{"name": "5 hours", "used": 45}]},
+            {"provider": "opencode-go", "asOf": self.now, "windows": [{"name": "5 hours", "used": 10}]},
             {"provider": "openrouter", "balance": "$19.58"},
         ]
         return app
@@ -2241,6 +2242,7 @@ class V10MainPageTests(IsolatedState, unittest.IsolatedAsyncioTestCase):
             shots = snapshot_dir(Path(tmp))
             for width in (80, 120):
                 app = self.fixture_app()
+                app.quota_svc.cached_raw = watch.separate_codex_quota_roles(app.quota_svc.cached_raw)
                 with patch("watch.load_all_agents", side_effect=AssertionError("UI must use fixture snapshot")), \
                      patch("watch.subprocess.run", side_effect=AssertionError("No live quota or process reads")):
                     async with app.run_test(size=(width, 40)) as pilot:
@@ -2250,9 +2252,11 @@ class V10MainPageTests(IsolatedState, unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(len(lines), 40)
                         self.assertTrue(all(display_width(line) <= width for line in lines))
                         quota = app.query_one("#compact-quota-line")
-                        self.assertLessEqual(quota.size.height, 2)
-                        quota_lines = "\n".join(lines[1:1 + quota.size.height])
-                        names = ("Codex", "Claude", "OpenCode Go", "OpenRouter")
+                        quota_lines = "\n".join(lines[quota.region.y:quota.region.bottom])
+                        names = (
+                            "本人 Business", "本人 Plus", watch.CODEX_QUOTA_ROLES["cold-spare"],
+                            "Codex", "Claude", "OpenCode Go", "OpenRouter",
+                        )
                         for name in names:
                             self.assertIn(name, quota_lines)
                         self.assertEqual(sorted(names, key=quota_lines.index), list(names))

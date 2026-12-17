@@ -1,5 +1,6 @@
 """v8 regressions at TSV, quota and rendered-output boundaries."""
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -691,12 +692,12 @@ class QuotaRegressions(unittest.TestCase):
             returncode=0, stdout='[{"provider":"openrouter","balance":"$0.00"}]',
         )):
             summary, raw = service.fetch(force=True)
-        for name in ("Claude", "Codex", "OpenCode Go", "OpenRouter"):
+        for name in ("Claude", "Codex", "OpenCode Go", "OpenRouter", "Cursor"):
             self.assertIn(name, summary)
         self.assertIn("Claude：無資料", summary)
         self.assertIn("OpenRouter $0.00", summary)
-        self.assertIn("X Super（Grok Bot＋Cursor）：無資料", summary)
-        self.assertEqual(len(raw), 5)
+        self.assertNotIn("X Super", summary)
+        self.assertEqual(len(raw), 8)
 
     def test_magpie_fixture_parses_every_provider_window(self):
         payload = self.FIXTURE.read_text(encoding="utf-8")
@@ -708,10 +709,10 @@ class QuotaRegressions(unittest.TestCase):
         }):
             with patch("watch.subprocess.run", return_value=Mock(returncode=0, stdout=payload)):
                 summary, raw = service.fetch(force=True)
-        providers = [item["provider"] for item in raw]
+        providers = [item["provider"] for item in raw if "accountRole" not in item]
         self.assertEqual(
             providers,
-            ["claude", "codex", "opencode-go", "openrouter", "x-super"],
+            list(watch.QUOTA_PROVIDER_NAMES),
         )
         self.assertIn("Claude 5h 50%", summary)
         self.assertIn("7d 46%", summary)
@@ -726,9 +727,9 @@ class QuotaRegressions(unittest.TestCase):
         openrouter = [item for item in raw if item["provider"] == "openrouter"][0]
         self.assertEqual(openrouter["kind"], "balance")
         self.assertEqual(openrouter["balance"], "$19.58")
-        self.assertIn("X Super（Grok Bot＋Cursor） 7d 22%", summary)
+        self.assertNotIn("X Super", summary)
         self.assertNotIn("Grok Bot 7d 22%", summary)
-        self.assertNotIn("Cursor 7d 21%", summary)
+        self.assertIn("Cursor 7d 21%", summary)
         details = watch.render_full_quota_view(raw)
         self.assertIn("帳戶餘額 $19.58", details)
         self.assertIn("資料時間：2026-10-25 15:00:54", details)
@@ -769,8 +770,9 @@ class QuotaRegressions(unittest.TestCase):
         self.assertIn("OpenCode Go 5h 4%", summary)
         self.assertIn("7d 14%", summary)
         self.assertIn("月 8%", summary)
-        self.assertIsNone(raw[0]["asOf"])
-        self.assertIsNotNone(watch.quota_epoch(raw[0]["fetchedAt"]))
+        row = next(item for item in raw if item["provider"] == "opencode-go")
+        self.assertIsNone(row["asOf"])
+        self.assertIsNotNone(watch.quota_epoch(row["fetchedAt"]))
 
     def test_magpie_failure_shows_no_data_without_crashing(self):
         for result in (
@@ -784,7 +786,7 @@ class QuotaRegressions(unittest.TestCase):
                     summary, raw = service.fetch(force=True)
                 self.assertIn("Claude：magpie 讀取失敗", summary)
                 self.assertIn("OpenRouter：magpie 讀取失敗", summary)
-                self.assertEqual(len(raw), 5)
+                self.assertEqual(len(raw), 8)
                 self.assertTrue(service.stale)
 
     def test_magpie_timeout_shows_no_data(self):
@@ -792,7 +794,7 @@ class QuotaRegressions(unittest.TestCase):
         with patch("watch.subprocess.run", side_effect=watch.subprocess.TimeoutExpired("magpie", 10)):
             summary, raw = service.fetch(force=True)
         self.assertIn("magpie 讀取失敗", summary)
-        self.assertEqual(len(raw), 5)
+        self.assertEqual(len(raw), 8)
         self.assertIn("逾時", service.last_error)
 
     def test_codex_session_limits_used_when_magpie_omits_codex(self):
@@ -813,7 +815,9 @@ class QuotaRegressions(unittest.TestCase):
             }]))
             with patch("watch.subprocess.run", return_value=magpie):
                 summary, raw = service.fetch(force=True)
-            codex = [item for item in raw if item["provider"] == "codex"][0]
+            codex = next(item for item in raw
+                         if item["provider"] == "codex" and "accountRole" not in item)
+            self.assertTrue(all(row["reason"] == "未知" for row in raw if "accountRole" in row))
             self.assertEqual(codex["asOf"], "2026-10-25T06:00:00Z")
             self.assertEqual([window["used"] for window in codex["windows"]], [12.0, 34.0])
             self.assertIn("Codex 5h 12% 7d 34%", summary)
@@ -841,7 +845,88 @@ class QuotaRegressions(unittest.TestCase):
                 summary, raw = service.fetch(force=True)
             self.assertIn("Codex 5h 55%", summary)
             self.assertNotIn("88%", summary)
-            self.assertEqual(raw[0]["asOf"], "2026-10-25T06:01:00Z")
+            row = next(item for item in raw
+                       if item["provider"] == "codex" and "accountRole" not in item)
+            self.assertEqual(row["asOf"], "2026-10-25T06:01:00Z")
+
+    def test_plus_cutoff_taipei(self):
+        for now, expected in [(1798214399, 4), (1798214400, 2)]:
+            rows = watch.separate_codex_quota_roles(
+                [{"provider":"codex", "accountRole":"personal-plus", "windows":[]}], now)
+            self.assertEqual(len(rows), expected)
+            self.assertEqual(any(r.get("accountRole") == "personal-plus" for r in rows),
+                             now < 1798214400)
+
+    def test_account_config_maps_synthetic_fingerprint_and_rejects_bad_entries(self):
+        user = "spare@example.invalid"
+        digest = hashlib.sha256(user.encode()).hexdigest()[:20]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "accounts.json"
+            defaults, empty = watch.load_codex_accounts(path)
+            self.assertEqual(empty, {})
+            for broken in ("{", "[]", '{"labels": [], "fingerprints": 1}'):
+                path.write_text(broken, encoding="utf-8")
+                self.assertEqual(watch.load_codex_accounts(path), (defaults, {}))
+            path.write_text(json.dumps({
+                "labels": {"cold-spare": "Example spare", "unknown": "x"},
+                "fingerprints": {digest: "cold-spare", "0" * 20: "unknown",
+                                 "short": "cold-spare", "1" * 20: []},
+            }), encoding="utf-8")
+            labels, fingerprints = watch.load_codex_accounts(path)
+        self.assertEqual(labels["cold-spare"], "Example spare")
+        self.assertNotIn("unknown", labels)
+        self.assertEqual(fingerprints, {digest: "cold-spare"})
+
+        payload = {"provider": "codex", "user": f" {user.upper()} ", "plan": "business",
+                   "readAt": "2026-10-25T06:01:00Z",
+                   "windows": [{"name": "5 hours", "used": 12, "window_minutes": 300}]}
+        with patch.object(watch, "CODEX_ACCOUNT_FINGERPRINTS", fingerprints):
+            item = watch.normalize_magpie_item(payload)
+            self.assertEqual(item["accountRole"], "cold-spare")
+            self.assertNotIn(user, json.dumps(item).lower())
+            self.assertNotIn("accountRole", watch.normalize_magpie_item({**payload, "plan": "plus"}))
+        with patch.object(watch, "CODEX_ACCOUNT_FINGERPRINTS", {}):
+            self.assertNotIn("accountRole", watch.normalize_magpie_item(payload))
+
+    def test_codex_roles_require_unique_attributed_source_and_hide_private_fields(self):
+        marker = "private@example.invalid"
+
+        def row(used, role=None, read_at="2026-10-25T06:01:00Z"):
+            return {
+                "provider": "codex", "accountRole": role, "readAt": read_at,
+                "name": marker, "email": marker, "accountId": marker,
+                "kind": marker, "balance": marker, "plan": "business",
+                "windows": [{"name": marker, "used": used,
+                             "resetsAt": f"{marker} 2026-10-25T08:00:00Z",
+                             "window_minutes": 300}],
+            }
+
+        payload = [row(11, "personal-business"), row(22, "personal-plus"),
+                   row(33, "personal-plus"),
+                   row(44, "cold-spare", f"{marker} 2026-10-25T06:01:00Z"),
+                   row(55, marker)]
+        service = watch.QuotaService(sessions_path=self.sessions)
+        with patch("watch.subprocess.run", return_value=Mock(
+            returncode=0, stdout=json.dumps(payload),
+        )):
+            summary, raw = service.fetch(force=True)
+        roles = {item["accountRole"]: item for item in raw if "accountRole" in item}
+        self.assertEqual(roles["personal-business"]["windows"][0]["used"], 11)
+        for role in ("personal-plus", "cold-spare"):
+            self.assertEqual(roles[role]["reason"], "未知")
+            self.assertEqual(roles[role]["windows"], [])
+        anonymous = [item for item in raw
+                     if item["provider"] == "codex" and "accountRole" not in item]
+        self.assertEqual([item["accountLabel"] for item in anonymous],
+                         [f"帳戶 {i}" for i in range(1, 5)])
+        self.assertEqual([item["windows"][0]["used"] for item in anonymous], [22, 33, 44, 55])
+        for view in (summary, watch.render_home_quota(raw, 80), watch.render_full_quota_view(raw),
+                     "\n".join(watch.render_plain_quota_details(raw))):
+            self.assertNotIn(marker, view)
+            for label in watch.CODEX_QUOTA_ROLES.values():
+                self.assertIn(label, view)
+            self.assertIn("帳戶 4", view)
+        self.assertNotIn(marker, json.dumps(raw))
 
     def test_quota_numbers_require_valid_value_and_source_time(self):
         invalid = [None, "bad", True, float("nan"), -2, 101]
@@ -975,7 +1060,7 @@ class QuotaRegressions(unittest.TestCase):
         raw = self.fixture_raw()
         markup = watch.render_home_quota(raw, 78, now=now)
         lines = [Text.from_markup(line).plain for line in markup.splitlines()]
-        self.assertEqual(len(lines), 2)
+        self.assertEqual(len(lines), 3)
         self.assertTrue(all(watch.display_width(line) <= 78 for line in lines))
         joined = " ".join(lines)
         positions = [joined.index(name) for name in ("Codex", "Claude", "OpenCode Go", "OpenRouter")]
@@ -986,7 +1071,7 @@ class QuotaRegressions(unittest.TestCase):
         self.assertIn("#e0af68", markup)
         self.assertNotIn("…", markup)
         wide = watch.render_home_quota(raw, 118, now=now)
-        self.assertEqual(len(wide.splitlines()), 1)
+        self.assertEqual(len(wide.splitlines()), 2)
         self.assertIn("OpenRouter $19.58", Text.from_markup(wide).plain)
 
 
@@ -1100,28 +1185,69 @@ class LocalQuotaSourceTests(unittest.TestCase):
         self.assertEqual(item["windows"], [])
         self.assertIn("無資料", item["reason"])
 
-    def test_service_adds_both_local_sources_to_the_quota_page(self):
+    def test_service_queries_cursor_and_skips_grok(self):
+        service = watch.QuotaService(sessions_path=self.root / "sessions")
+        payload = [{"provider": provider, "error": "unexpected provider error"}
+                   for provider in ("grok", "grok-bot", "x-super")]
+        payload.append({"provider": "cursor", "windows": [{"name": "7 days", "used": 0}]})
+        with patch.multiple("watch", read_grok_quota_item=Mock(),
+                            read_cursor_quota_item=Mock()), patch(
+            "watch.subprocess.run", return_value=Mock(returncode=0, stdout=json.dumps(payload)),
+        ) as run:
+            summary, raw = service.fetch(force=True)
+            watch.read_grok_quota_item.assert_not_called()
+            watch.read_cursor_quota_item.assert_not_called()
+        self.assertEqual([c.args[0] for c in run.call_args_list], [
+            [watch.MAGPIE_COMMAND, "quota", "refresh", provider, "--json"]
+            for provider in ("codex", "claude", "opencode-go", "openrouter", "cursor")])
+        self.assertIn("Cursor 7d 0%", summary)
+        for view in (summary, watch.render_home_quota(raw, 80), watch.render_full_quota_view(raw),
+                     "\n".join(watch.render_plain_quota_details(raw)), json.dumps(raw)):
+            for name in ("Grok", "X Super", "unexpected provider error"):
+                self.assertNotIn(name, view)
+        self.assertEqual({item["provider"] for item in raw},
+                         {"codex", "claude", "opencode-go", "openrouter", "cursor"})
+
+    def test_cursor_falls_back_only_when_magpie_has_no_usable_windows(self):
+        window = {"name": "7 days", "used": 99}
+        empty = Mock(returncode=0, stdout="[]")
+        for response in (
+            empty,
+            Mock(returncode=1, stdout="", stderr="private detail"),
+            Mock(returncode=0, stdout="not json"),
+            Mock(returncode=0, stdout=json.dumps([
+                {"provider": "cursor", "windows": [{"used": -1}],
+                 "balance": "not a Cursor quota window"},
+                {"provider": "cursor", "windows": [window], "error": "private detail"},
+            ])),
+            watch.subprocess.TimeoutExpired("magpie", 10),
+        ):
+            with self.subTest(response=response):
+                service = watch.QuotaService(sessions_path=self.root / "sessions")
+                with patch.dict(os.environ, {
+                    "AGENT_WATCH_CURSOR_QUOTA": str(self.FIXTURES / "cursor_quota.json"),
+                }), patch("watch.subprocess.run", side_effect=[empty] * 4 + [response]):
+                    summary, raw = service.fetch(force=True)
+                self.assertIn("Cursor 7d 21%", summary)
+                self.assertEqual(sum(item["provider"] == "cursor" for item in raw), 1)
+                self.assertNotIn("99%", summary)
+                self.assertFalse(service.stale)
+                self.assertEqual(service.last_error, "")
+
+    def test_cursor_without_both_sources_clears_previous_numbers(self):
         service = watch.QuotaService(sessions_path=self.root / "sessions")
         with patch.dict(os.environ, {
-            "AGENT_WATCH_GROK_QUOTA": str(self.FIXTURES / "grok_pace.json"),
-            "AGENT_WATCH_CURSOR_QUOTA": str(self.FIXTURES / "cursor_quota.json"),
+            "AGENT_WATCH_CURSOR_QUOTA": str(self.root / "missing.json"),
         }):
+            with patch("watch.subprocess.run", return_value=Mock(returncode=0, stdout=json.dumps([
+                {"provider": "cursor", "windows": [{"name": "7 days", "used": 99}]},
+            ]))):
+                self.assertIn("Cursor 7d 99%", service.fetch(force=True)[0])
             with patch("watch.subprocess.run", return_value=Mock(returncode=0, stdout="[]")):
                 summary, raw = service.fetch(force=True)
-        self.assertEqual(len(raw), 5)
-        self.assertEqual(
-            [item["provider"] for item in watch.ordered_quota_items(raw)],
-            ["codex", "claude", "opencode-go", "openrouter", "x-super"],
-        )
-        self.assertIn("X Super（Grok Bot＋Cursor） 7d 22%", summary)
-        page = "\n".join(Text.from_markup(line).plain
-                         for line in watch.render_full_quota_view(raw, 100, now=self.NOW).splitlines())
-        self.assertIn("X Super（Grok Bot＋Cursor）", page)
-        self.assertIn("7d", page)
-        self.assertIn("Grok Bot 7 天 22.5%（02:32）", page)
-        self.assertIn("Cursor 7 天 21.1%（02:12）", page)
-        self.assertIn("兩邊不相加", page)
-        self.assertIn("資料時間：2026-10-27 02:32:49", page)
+        self.assertIn("Cursor：無資料", summary)
+        self.assertNotIn("99%", summary)
+        self.assertNotIn("99%", watch.render_full_quota_view(raw))
 
 
 class QuotaSnapshotTests(unittest.IsolatedAsyncioTestCase):
@@ -1132,7 +1258,7 @@ class QuotaSnapshotTests(unittest.IsolatedAsyncioTestCase):
     def screen_text(app):
         return "\n".join(strip.text for strip in app.screen._compositor.render_strips())
 
-    async def test_s4_quota_snapshots_keep_four_providers_at_80_and_120(self):
+    async def test_s4_quota_snapshots_keep_five_providers_at_80_and_120(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runs, done = root / "agent-runs.tsv", root / "agent-runs-done.tsv"
@@ -1140,7 +1266,17 @@ class QuotaSnapshotTests(unittest.IsolatedAsyncioTestCase):
             done.write_text("")
             state = root / "state.json"
             state.write_text('{"version": 1, "tasks": {}, "projects": {}}')
-            payload = self.FIXTURE.read_text(encoding="utf-8")
+            rows = json.loads(self.FIXTURE.read_text(encoding="utf-8"))
+            rows.append({
+                "provider": "cursor",
+                "readAt": "2026-10-25T14:30:00+08:00",
+                "windows": [
+                    {"name": "5 hours", "used": 11},
+                    {"name": "7 days", "used": 22},
+                    {"name": "Month", "used": 33},
+                ],
+            })
+            payload = json.dumps(rows)
             service = watch.QuotaService(sessions_path=root / "sessions")
             fixtures = Path(__file__).parent / "tests" / "fixtures"
             with patch.dict(os.environ, {
@@ -1169,10 +1305,12 @@ class QuotaSnapshotTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(lines), 40)
                     self.assertTrue(all(watch.display_width(line) <= width for line in lines))
                     self.assertFalse(app.ui_error)
-                    for name in ("Codex", "Claude", "OpenCode Go", "OpenRouter"):
+                    for name in ("Codex", "Claude", "OpenCode Go", "OpenRouter", "Cursor"):
                         self.assertIn(name, text)
                     self.assertIn("85% 告急", text)
                     self.assertIn("50% 燒太快", text)
+                    for cursor_percent in ("11%", "22%", "33%"):
+                        self.assertIn(cursor_percent, text)
                     self.assertIn("資料時間：", text)
                     self.assertNotIn("…", text)
                     (shots / ("v10-s4-quota-%dx40.txt" % width)).write_text(

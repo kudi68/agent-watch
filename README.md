@@ -250,27 +250,27 @@ without a TTY, useful for logs and CI):
 ./agent-watch-v8 --help
 ```
 
-If neither `magpie` nor a Codex sessions directory is available, the quota line
-shows `無資料` (no data). That is expected and not an error; every other part of
-the dashboard keeps working.
+Providers without usable quota data show `無資料` (no data) or a read-failure
+message. The rest of the dashboard keeps working.
 
-### 額度頁的 X Super（Grok Bot＋Cursor）
+### 額度帳號分列
 
-X Super 訂閱把 Grok Bot 和 Cursor 算進同一個每週額度池，所以額度頁只顯示一列
-「X Super（Grok Bot＋Cursor）」。兩個來源的 `resetAt` 對得上，畫面取樣本時間較新的
-那一筆，另一筆的原值列在下面，**兩邊不相加**。只讀下面兩個本機檔，皆為唯讀：
+帳號顯示名稱與雜湊只放在本機：把 `accounts.example.json` 複製成 `accounts.local.json`
+（已列入 `.gitignore`）再填入，或用 `AGENT_WATCH_ACCOUNTS` 指到其他位置。改完須重啟看板。
+雜湊是帳號字串去頭尾空白、轉小寫後 SHA-256 的前 20 個十六進位字元。
+沒有設定檔時使用通用名稱，也不以雜湊辨識帳號。
 
-- **Grok Bot**：`~/Library/Application Support/com.nyanako.tokenbar/quota-pace-history-v3.json`。
-  看板只取 `series` 裡 `providerId` 是 `grok-bot` 的那一筆，用最後一個 sample 的
-  `usedPercent`、`resetAt`、`sampledAt`、`durationSeconds`。帳號欄位不讀、不顯示、不記錄。
-  這個檔約 2 MB，所以看板在背景執行緒讀，並快取至少 60 秒；mtime 沒變就不重讀。
-- **Cursor**：`~/Projects/status/quota-codexbar.json`（已去識別化的匯出檔）。只取
-  `providers` 裡 `provider` 是 `cursor` 的 `windows[].label`、`usedPercent`、
-  `resetsAt` 與 `updatedAt`。
+首頁、額度頁和 `--once` 分列本人 Business、本人 Plus（至 12/25）與冷備帳號。
+上游若能確認角色，可在 Codex 額度列提供 `accountRole`，使用 `personal-business`、
+`personal-plus` 或 `cold-spare`。每個角色須有唯一一筆明確標記且有讀取時間及有效用量的資料，
+否則該角色顯示「未知」。本機 Codex session 的備用讀值維持匿名。
+同服務的多筆未對應讀值分開顯示為「帳戶 1」、「帳戶 2」等，序號只代表本次清單順序。
+也接受本機設定檔列出的帳號雜湊搭配相符方案，不保留原文，不以順序推斷。台北時間 2026/12/26 起不顯示已識別的 Plus。
 
-任一個檔讀不到、JSON 壞掉或沒有對應區塊時，另一個來源照常顯示，並註明只有一邊有數字。
-兩個都讀不到才顯示「無資料」。看板不猜數字。
-時間進度（時間過了多少 vs 用量多少）跟其他服務用同一套規則。
+看板向 Magpie 分別刷新 Codex、Claude、OpenCode Go、OpenRouter 與 Cursor。
+Cursor 優先採用 Magpie 的有效額度窗口。遇到讀取錯誤或沒有有效用量時，
+才讀去識別化的 CodexBar 匯出檔。兩個來源都沒有可用資料時顯示「無資料」。
+Grok 與 X Super 維持排除，不刷新也不讀本機資料。
 
 ### 完成時間
 
@@ -294,9 +294,9 @@ Everything machine-specific is read from the environment. CLI flags `--runs` and
 | `AGENT_WATCH_ARCH` | `arch.json` next to `watch.py` | Architecture graph definition |
 | `AGENT_WATCH_MAINLINE` | `MAINLINE-current.tsv` next to `watch.py` (else `$AGENT_WATCH_RUNS_ROOT/MAINLINE-current.tsv`) | Mainline grouping table (see below) |
 | `AGENT_WATCH_DECISIONS` | `~/Projects/status/decisions` | Decision-node folder shown in the 專案樹 tab |
-| `AGENT_WATCH_MAGPIE` | `magpie` | Executable used for `quota --json` |
-| `AGENT_WATCH_GROK_QUOTA` | `~/Library/Application Support/com.nyanako.tokenbar/quota-pace-history-v3.json` | Syrtis pace history read for the Grok Bot window |
-| `AGENT_WATCH_CURSOR_QUOTA` | `~/Projects/status/quota-codexbar.json` | De-identified CodexBar export read for the Cursor windows |
+| `AGENT_WATCH_MAGPIE` | `magpie` | Executable used for `quota refresh <provider> --json` |
+| `AGENT_WATCH_ACCOUNTS` | `accounts.local.json` beside `watch.py` | Private account labels and fingerprints; git-ignored |
+| `AGENT_WATCH_CURSOR_QUOTA` | `~/Projects/status/quota-codexbar.json` | De-identified CodexBar export used as the Cursor fallback |
 
 `scripts/night-watch.sh` uses `AGENT_WATCH_RUNS_ROOT` in its `main_example`; the bash
 test accepts `NIGHT_WATCH_SCRIPT` to point at a different copy of that helper.
